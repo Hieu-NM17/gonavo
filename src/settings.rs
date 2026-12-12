@@ -84,7 +84,7 @@ impl Default for Settings {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             excluded: String::new(),
             web_suggestions: true,
-            update_check: true,
+            update_check: false,
             language: LanguageSetting::Auto,
             glass_style: GlassStyle::Liquid,
         }
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(settings.hotkey, "Alt+Space");
         assert!(settings.searches(std::path::Path::new(r"C:\Windows")));
         assert!(settings.web_suggestions);
-        assert!(settings.update_check);
+        assert!(!settings.update_check);
         assert_eq!(settings.glass_style, GlassStyle::Liquid);
     }
 
@@ -304,7 +304,8 @@ mod tests {
         assert!(!parsed.searches(std::path::Path::new(r"e:\data")));
         assert!(parsed.searches(std::path::Path::new(r"D:\data")));
         assert!(!parsed.web_suggestions);
-        assert!(parsed.update_check);
+        assert!(!parsed.update_check);
+        assert!(Settings::parse("update_check=true\n").update_check);
         assert!(!Settings::parse("update_check=false\n").update_check);
         assert_eq!(parsed.language, LanguageSetting::Fixed(Language::Ru));
         assert_eq!(parsed.glass_style, GlassStyle::Light);
@@ -338,6 +339,7 @@ mod tests {
             Settings::parse(&settings.render()),
             Settings {
                 web_suggestions: false,
+                update_check: true,
                 ..Settings::default()
             }
         );
