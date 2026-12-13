@@ -8,18 +8,22 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
 };
 use windows_sys::Win32::Foundation::{OBJ_DONT_REPARSE, OBJ_FORCE_ACCESS_CHECK, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
 
 pub struct Root {
     root: File,
@@ -126,7 +130,7 @@ fn open_child(parent: &File, component: &Component) -> Option<File> {
             &attributes,
             &mut status,
             SHARE,
-            kind | FILE_SYNCHRONOUS_IO_NONALERT,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
         )
     };
     if result < 0 {
@@ -134,7 +138,32 @@ fn open_child(parent: &File, component: &Component) -> Option<File> {
     }
     let file = open_file(handle).ok()?;
     let (id, attributes) = identity(&file).ok()?;
-    (id == component.id && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(file)
+    if id != component.id {
+        return None;
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && !reparse_tag(&file).is_some_and(is_cloud_reparse_tag)
+    {
+        return None;
+    }
+    Some(file)
+}
+
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+}
+
+fn reparse_tag(file: &File) -> Option<u32> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.ReparseTag)
 }
 
 fn identity(file: &File) -> io::Result<(u64, u32)> {
@@ -144,4 +173,21 @@ fn identity(file: &File) -> io::Result<(u64, u32)> {
     }
     let id = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
     Ok((id, info.dwFileAttributes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cloud_reparse_tag;
+
+    #[test]
+    fn allows_windows_cloud_reparse_tags_and_rejects_symlinks_and_junctions() {
+        assert!(is_cloud_reparse_tag(0x9000_001A));
+        assert!(is_cloud_reparse_tag(0x9000_101A));
+        assert!(is_cloud_reparse_tag(0x9000_601A));
+        assert!(is_cloud_reparse_tag(0x9000_F01A));
+        assert!(!is_cloud_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_cloud_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_cloud_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+        assert!(!is_cloud_reparse_tag(0));
+    }
 }

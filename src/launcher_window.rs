@@ -2573,9 +2573,37 @@ impl Ui {
         self.sync_field();
     }
 
+    fn set_chip(&self, next: Option<usize>) {
+        self.chip.set(next);
+        self.scroll.set(0.0);
+        self.scroll_now.set(0.0);
+        self.highlight.set(None);
+        let query = self.items_query.borrow().clone();
+        if self.web_eligible(&query) && *self.web_query.borrow() != query {
+            self.schedule_web(self.generation.get(), &query);
+        }
+        self.arrange(self.unavailable.get());
+    }
+
     fn handle_key(&self, message: &MSG) -> bool {
         if message.message == WM_CHAR && message.hwnd == self.edit.get() && message.wParam == 0x7f {
             return true;
+        }
+        if message.message == WM_SYSKEYDOWN && message.hwnd == self.edit.get() {
+            let key = message.wParam as u16;
+            let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+            let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            if alt
+                && !control
+                && !composing(self.edit.get())
+                && self.has_chips()
+                && (0x31..=0x35).contains(&key)
+            {
+                let index = (key - 0x31) as usize;
+                self.set_chip((self.chip.get() != Some(index)).then_some(index));
+                return true;
+            }
+            return false;
         }
         if message.message != WM_KEYDOWN || message.hwnd != self.edit.get() {
             return false;
@@ -2642,6 +2670,11 @@ impl Ui {
                     self.enter(Mode::Search);
                 } else {
                     self.hide();
+                }
+            }
+            VK_TAB if control => {
+                if self.has_chips() {
+                    self.set_chip(next_chip(self.chip.get(), CHIPS.len(), !shift));
                 }
             }
             VK_TAB => {
@@ -3052,16 +3085,7 @@ impl Ui {
                 x >= area.left && x < area.right && y >= area.top && y < area.bottom
             });
         if let Some(chip) = chip {
-            self.chip
-                .set((self.chip.get() != Some(chip)).then_some(chip));
-            self.scroll.set(0.0);
-            self.scroll_now.set(0.0);
-            self.highlight.set(None);
-            let query = self.items_query.borrow().clone();
-            if self.web_eligible(&query) && *self.web_query.borrow() != query {
-                self.schedule_web(self.generation.get(), &query);
-            }
-            self.arrange(self.unavailable.get());
+            self.set_chip((self.chip.get() != Some(chip)).then_some(chip));
             return;
         }
         if y <= BAR {
@@ -5431,6 +5455,36 @@ mod tests {
                     render_frame("launcher_standard_vi_modes.bmp", true);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cycles_filter_chips_forward_and_backward() {
+        assert_eq!(super::next_chip(None, 5, true), Some(0));
+        assert_eq!(super::next_chip(Some(0), 5, true), Some(1));
+        assert_eq!(super::next_chip(Some(4), 5, true), None);
+        assert_eq!(super::next_chip(None, 5, false), Some(4));
+        assert_eq!(super::next_chip(Some(4), 5, false), Some(3));
+        assert_eq!(super::next_chip(Some(0), 5, false), None);
+        assert_eq!(super::next_chip(None, 0, true), None);
+    }
+}
+
+fn next_chip(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if forward {
+        match current {
+            None => Some(0),
+            Some(index) if index + 1 < count => Some(index + 1),
+            Some(_) => None,
+        }
+    } else {
+        match current {
+            None => Some(count - 1),
+            Some(0) => None,
+            Some(index) => Some(index - 1),
         }
     }
 }
