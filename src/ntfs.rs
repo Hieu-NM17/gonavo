@@ -2,7 +2,7 @@ use crate::catalog::{
     CHANGE_REASONS, Catalog, FILE_CREATE, FILE_DELETE, HARD_LINK_CHANGE, META_CHANGE_REASONS,
     Record, invalid_data, is_indexable, validate_name,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -537,24 +537,20 @@ impl Volume {
         }
         let mut extensions: Vec<(u64, u64, Vec<u16>)> = Vec::new();
         let mut ext_sizes: Vec<(u64, u64)> = Vec::new();
+        let mut base_meta: HashMap<u64, (bool, u64, u32)> = HashMap::new();
 
         self.scan_mft(|rec_num, raw| {
-            process_raw_record(rec_num, raw, &mut catalog, &mut extensions, &mut ext_sizes);
+            process_raw_record(
+                rec_num,
+                raw,
+                &mut catalog,
+                &mut extensions,
+                &mut ext_sizes,
+                &mut base_meta,
+            );
         })?;
 
-        for (base_id, parent, name) in extensions {
-            if let Some(directory) = catalog.is_directory(base_id) {
-                catalog.insert_link(Record {
-                    id: base_id,
-                    parent,
-                    reason: 0,
-                    directory,
-                    name,
-                    size: 0,
-                    modified: 0,
-                });
-            }
-        }
+        apply_extensions(&mut catalog, extensions, &base_meta);
         for (base_id, size) in ext_sizes {
             catalog.set_size(base_id, size);
         }
@@ -783,12 +779,43 @@ fn parse_mft_meta_only(record: &[u8]) -> Option<ParsedMeta> {
     })
 }
 
+fn apply_extensions(
+    catalog: &mut Catalog,
+    extensions: Vec<(u64, u64, Vec<u16>)>,
+    base_meta: &HashMap<u64, (bool, u64, u32)>,
+) {
+    for (base_id, parent, name) in extensions {
+        if let Some(directory) = catalog.is_directory(base_id) {
+            catalog.insert_link(Record {
+                id: base_id,
+                parent,
+                reason: 0,
+                directory,
+                name,
+                size: 0,
+                modified: 0,
+            });
+        } else if let Some(&(directory, size, modified)) = base_meta.get(&base_id) {
+            catalog.insert_link(Record {
+                id: base_id,
+                parent,
+                reason: 0,
+                directory,
+                name,
+                size,
+                modified,
+            });
+        }
+    }
+}
+
 fn process_raw_record(
     rec_num: u64,
     raw: &mut [u8],
     catalog: &mut Catalog,
     extensions: &mut Vec<(u64, u64, Vec<u16>)>,
     ext_sizes: &mut Vec<(u64, u64)>,
+    base_meta: &mut HashMap<u64, (bool, u64, u32)>,
 ) {
     if !apply_usa_fixup(raw) {
         return;
@@ -861,6 +888,7 @@ fn process_raw_record(
         }
         offset += len;
     }
+    let mut inserted_base_link = false;
     let mut name_buf = [0u16; 255];
     let mut visit_span = |(parent, start, name_len): (u64, usize, usize)| {
         for (dst, pair) in name_buf[..name_len]
@@ -876,6 +904,7 @@ fn process_raw_record(
         if base_record == 0 {
             let file_size = if directory { 0 } else { size.unwrap_or(0) };
             catalog.insert_link_utf16(id, parent, directory, slice, file_size, modified);
+            inserted_base_link = true;
         } else {
             extensions.push((base_record, parent, slice.to_vec()));
         }
@@ -885,6 +914,10 @@ fn process_raw_record(
     }
     for span in extra_names {
         visit_span(span);
+    }
+    if base_record == 0 && !inserted_base_link {
+        let file_size = if directory { 0 } else { size.unwrap_or(0) };
+        base_meta.insert(id, (directory, file_size, modified));
     }
     if base_record != 0
         && let Some(ext_size) = size
@@ -1270,7 +1303,15 @@ mod tests {
             size: 0,
             modified: 0,
         });
-        process_raw_record(30, &mut raw, &mut catalog, &mut extensions, &mut ext_sizes);
+        let mut base_meta = HashMap::new();
+        process_raw_record(
+            30,
+            &mut raw,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+            &mut base_meta,
+        );
         assert!(extensions.is_empty());
         assert!(ext_sizes.is_empty());
         assert_eq!(catalog.counts(), (2, 2));
@@ -1361,12 +1402,14 @@ mod tests {
             ],
             false,
         );
+        let mut base_meta = HashMap::new();
         process_raw_record(
             20,
             &mut resident,
             &mut catalog,
             &mut extensions,
             &mut ext_sizes,
+            &mut base_meta,
         );
 
         // Non-resident big file (8.5 GiB) + secondary extent (lowest_vcn=100, size=0 should not overwrite!)
@@ -1384,7 +1427,14 @@ mod tests {
             ],
             false,
         );
-        process_raw_record(21, &mut big, &mut catalog, &mut extensions, &mut ext_sizes);
+        process_raw_record(
+            21,
+            &mut big,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+            &mut base_meta,
+        );
 
         // Fragmented file whose unnamed $DATA lives in an extension record!
         let frag_id = (3u64 << 48) | 22;
@@ -1411,6 +1461,7 @@ mod tests {
             &mut catalog,
             &mut extensions,
             &mut ext_sizes,
+            &mut base_meta,
         );
         process_raw_record(
             23,
@@ -1418,6 +1469,7 @@ mod tests {
             &mut catalog,
             &mut extensions,
             &mut ext_sizes,
+            &mut base_meta,
         );
         for (base_id, size) in ext_sizes {
             catalog.set_size(base_id, size);
@@ -1439,6 +1491,74 @@ mod tests {
         assert_eq!(
             catalog.entry_meta(s_frag),
             Some((false, 1_793_148_928, unix_ts as u32))
+        );
+    }
+
+    #[test]
+    fn indexes_directory_whose_file_name_lives_only_in_an_extension_record() {
+        let mut catalog = Catalog::new(1, 0);
+        let mut extensions = Vec::new();
+        let mut ext_sizes = Vec::new();
+        let mut base_meta = HashMap::new();
+
+        let unix_ts = 1_700_000_000u64;
+        let filetime = (unix_ts + WINDOWS_EPOCH_DIFF_SECS) * 10_000_000;
+
+        // Base directory record (e.g. OneDrive folder with large reparse/EA attrs) with NO inline $FILE_NAME
+        let dir_id = (4u64 << 48) | 40;
+        let mut dir_base = build_record(
+            4,
+            MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY,
+            0,
+            &[standard_info_attr(filetime)],
+            false,
+        );
+        let mut dir_ext = build_record(
+            1,
+            MFT_FLAG_IN_USE,
+            dir_id,
+            &[file_name_attr(5, 1, "OneDrive")],
+            false,
+        );
+        let mut child_dir = build_record(
+            1,
+            MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY,
+            0,
+            &[file_name_attr(dir_id, 1, "AI-Instruction")],
+            false,
+        );
+
+        process_raw_record(
+            40,
+            &mut dir_base,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+            &mut base_meta,
+        );
+        process_raw_record(
+            41,
+            &mut dir_ext,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+            &mut base_meta,
+        );
+        process_raw_record(
+            42,
+            &mut child_dir,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+            &mut base_meta,
+        );
+        apply_extensions(&mut catalog, extensions, &base_meta);
+        catalog.remove_unreachable();
+
+        let index = catalog.search_index();
+        assert_eq!(
+            index.search(&catalog, "E:\\", "AI-Instruction", 20).paths,
+            [std::path::PathBuf::from(r"E:\OneDrive\AI-Instruction")]
         );
     }
 }
